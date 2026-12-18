@@ -72,12 +72,83 @@ function buildTicketControlRow(claimed) {
   return [row, row2];
 }
 
+// ============ معالجة التذاكر اليتيمة (السجل مفتوح بس الروم محذوف) ============
+const ORPHAN_REASON = 'الروم محذوف - إغلاق تلقائي من النظام';
+
+/**
+ * هل روم التذكرة موجود فعلًا؟
+ * - false فقط إذا ديسكورد أكد إن الروم غير موجود.
+ * - أي خطأ ثاني (شبكة، ريت ليمت...) نرجّع true عشان ما نقفل تذكرة سليمة بالغلط.
+ */
+async function channelExists(guild, channelId) {
+  if (guild.channels.cache.has(channelId)) return true;
+  try {
+    await guild.channels.fetch(channelId);
+    return true;
+  } catch (err) {
+    // 10003 = Unknown Channel | GuildChannelUnowned = الروم مو تابع لهذا السيرفر
+    if (err?.code === 10003 || err?.code === 'GuildChannelUnowned') return false;
+    console.error(`تعذر التأكد من وجود الروم ${channelId}:`, err?.message || err);
+    return true;
+  }
+}
+
+// يقفل سجل التذكرة بالداتابيس (ذريًا) — يرجّع السجل بعد التحديث أو null إذا كان مقفول أصلًا
+async function releaseOrphanedTicket(ticket, reason = ORPHAN_REASON) {
+  return Ticket.findOneAndUpdate(
+    { _id: ticket._id, status: { $ne: 'closed' } },
+    { $set: { status: 'closed', closedBy: null, closeReason: reason, closedAt: new Date() } },
+    { new: true }
+  );
+}
+
+function logOrphanRelease(guild, tickets, source) {
+  if (!tickets.length) return;
+  const lines = tickets.map(t => `• #${t.ticketNumber} (${t.typeLabel || t.typeKey}) — <@${t.openerId}>`).join('\n');
+  sendTicketLog(guild, `🧹 **تحرير تذاكر روماتها محذوفة** (${source}) — العدد: **${tickets.length}**\n${lines}`.slice(0, 4000));
+}
+
+/**
+ * يفحص التذاكر المفتوحة ويقفل اللي رومها محذوف.
+ * filter: شرط إضافي (مثلًا { openerId } لعضو واحد) — الافتراضي كل التذاكر المفتوحة.
+ */
+async function cleanupOrphanedTickets(guild, { filter = {}, source = 'يدوي' } = {}) {
+  const open = await Ticket.find({ ...filter, status: { $ne: 'closed' } });
+  const released = [];
+  const alive = [];
+
+  for (const ticket of open) {
+    if (await channelExists(guild, ticket.channelId)) {
+      alive.push(ticket);
+      continue;
+    }
+    const updated = await releaseOrphanedTicket(ticket);
+    if (updated) released.push(updated);
+  }
+
+  logOrphanRelease(guild, released, source);
+  return { checked: open.length, released, alive };
+}
+
 // ============ إنشاء تذكرة جديدة ============
 async function handleCreateTicket(interaction) {
   const typeKey = interaction.values[0];
   await interaction.deferReply({ ephemeral: true });
 
-  const existing = await Ticket.findOne({ openerId: interaction.user.id, status: { $ne: 'closed' } });
+  // ⭐ نتأكد إن التذكرة المفتوحة فعلًا موجودة. اللي رومها محذوف نحررها تلقائيًا ونكمل فتح التذكرة الجديدة
+  const openTickets = await Ticket.find({ openerId: interaction.user.id, status: { $ne: 'closed' } });
+  let existing = null;
+  const releasedOrphans = [];
+  for (const t of openTickets) {
+    if (await channelExists(interaction.guild, t.channelId)) {
+      existing = existing || t;
+    } else {
+      const updated = await releaseOrphanedTicket(t);
+      if (updated) releasedOrphans.push(updated);
+    }
+  }
+  logOrphanRelease(interaction.guild, releasedOrphans, `تلقائي عند محاولة <@${interaction.user.id}> فتح تذكرة جديدة`);
+
   if (existing) {
     await interaction.editReply({ content: `⚠️ لديك تذكرة مفتوحة بالفعل: <#${existing.channelId}>\nلازم تُغلق قبل ما تفتح تذكرة جديدة.` });
     try {
@@ -235,6 +306,10 @@ async function handleCall(interaction) {
 
 // ============ المودالات: تغيير الاسم / إضافة / حذف عضو ============
 function openRenameModal(interaction) {
+  // تغيير الاسم للإدارة فقط (الزر ظاهر للجميع داخل التذكرة، فنفحص الصلاحية عند الضغط)
+  if (!isAdmin(interaction.member)) {
+    return interaction.reply({ content: '❌ تغيير اسم التذكرة مخصص للإدارة فقط.', ephemeral: true });
+  }
   const modal = new ModalBuilder().setCustomId('ticket_rename_modal').setTitle('تغيير اسم التذكرة');
   const input = new TextInputBuilder().setCustomId('new_name').setLabel('الاسم الجديد').setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(90);
   modal.addComponents(new ActionRowBuilder().addComponents(input));
@@ -261,9 +336,20 @@ function extractUserId(raw) {
 }
 
 async function handleRenameSubmit(interaction) {
-  const newName = interaction.fields.getTextInputValue('new_name');
-  await interaction.channel.setName(newName.slice(0, 90));
-  await interaction.reply({ content: `✏️ تم تغيير اسم التذكرة إلى **${newName}**` });
+  // حماية مضاعفة: حتى لو وصل المودال بأي طريقة، التنفيذ للإدارة فقط
+  if (!isAdmin(interaction.member)) {
+    return interaction.reply({ content: '❌ تغيير اسم التذكرة مخصص للإدارة فقط.', ephemeral: true });
+  }
+
+  const newName = interaction.fields.getTextInputValue('new_name').trim();
+  if (!newName) {
+    return interaction.reply({ content: '❌ الاسم الجديد لا يمكن أن يكون فارغًا.', ephemeral: true });
+  }
+
+  // ديسكورد يحدد تغيير اسم الروم بمرتين كل 10 دقائق، فنأجل الرد عشان ما ينتهي التفاعل أثناء الانتظار
+  await interaction.deferReply();
+  const updated = await interaction.channel.setName(newName.slice(0, 90));
+  await interaction.editReply({ content: `✏️ تم تغيير اسم التذكرة إلى **${updated.name}**` });
 }
 
 async function handleAddSubmit(interaction) {
@@ -377,5 +463,6 @@ module.exports = {
   openRenameModal, openAddMemberModal, openRemoveMemberModal,
   handleRenameSubmit, handleAddSubmit, handleRemoveSubmit,
   handleCloseButtonClick, handleCloseCancel, openCloseReasonModal, handleCloseReasonSubmit,
-  closeTicketChannel
+  closeTicketChannel,
+  channelExists, releaseOrphanedTicket, logOrphanRelease, cleanupOrphanedTickets
 };
