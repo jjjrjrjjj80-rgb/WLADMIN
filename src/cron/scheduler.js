@@ -9,7 +9,7 @@ const { todayKey } = require('../utils/dateUtils');
 const { isAdmin } = require('../utils/permissions');
 const { sendAdminLog } = require('../utils/logger');
 const { finalizeLeave } = require('../handlers/leaveHandler');
-const { closeTicketChannel } = require('../handlers/ticketHandler');
+const { closeTicketChannel, channelExists, releaseOrphanedTicket, logOrphanRelease } = require('../handlers/ticketHandler');
 
 function start(client) {
   // ==== الرول اليومي ====
@@ -103,6 +103,10 @@ function start(client) {
         const channel = guild.channels.cache.get(ticket.channelId);
         if (channel) {
           await closeTicketChannel(channel, guild, null, 'إغلاق تلقائي - لا يوجد رد من العضو خلال المهلة المحددة');
+        } else if (!(await channelExists(guild, ticket.channelId))) {
+          // الروم انحذف قبل ما ينتهي العد — نقفل السجل بدل ما يبقى مفتوح للأبد ويمنع العضو
+          const updated = await releaseOrphanedTicket(ticket);
+          if (updated) logOrphanRelease(guild, [updated], 'انتهاء مهلة الاستدعاء والروم محذوف');
         }
       }
     }
